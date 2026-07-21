@@ -1,86 +1,47 @@
-import sys
-import subprocess
-import csv
-import matplotlib.pyplot as plt
+import sys, subprocess, os, statistics
 from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-EXE = PROJECT_ROOT / "src" / "main" 
+EXE = PROJECT_ROOT / "src" / "main"
 DATA_DIR = PROJECT_ROOT / "data" / "wvcp-instances"
-LOG_DIR = PROJECT_ROOT / "results"
 
-PARAMS = ["50", "0.3", "100", "1"]
+def get_params(file_path):
+    try:
+        with open(file_path) as f:
+            n = len(set(x for l in (line.split() for line in f if line.strip() and not line.startswith(('#', '%'))) for x in l[:2]))
+        return ["50", "0.02", "0.8", "3", "0.1", "800" if n >= 200 else "400", "30"]
+    except:
+        return ["100", "0.02", "0.8", "3", "0.1", "500", "30"]
 
 def run_single(file_path):
-    LOG_DIR.mkdir(exist_ok=True)
-    dest_log = LOG_DIR / f"log_{file_path.stem}.csv"
-    cmd = [str(EXE), str(file_path)] + PARAMS + [str(dest_log)]
-    
+    cmd = [str(EXE), str(file_path)] + get_params(file_path)
     try:
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
-        return f"Completato: {file_path.name}"
+        res = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        fits, times = [], []
+        for line in res.stdout.splitlines():
+            if "Fitness:" in line and "Time:" in line:
+                parts = line.split('|')
+                times.append(float(parts[1].split(':')[1].replace('s', '').strip()))
+                fits.append(float(parts[2].split(':')[1].strip()))
+        if fits:
+            best = min(fits)
+            avg = statistics.mean(fits)
+            std = statistics.stdev(fits) if len(fits) > 1 else 0.0
+            avg_t = statistics.mean(times)
+            return f"[{file_path.name:<15}] Best: {best:.0f} | Avg: {avg:.2f} | Std: {std:.2f} | AvgTime: {avg_t:.4f}s"
+        return f"[{file_path.name}] No valid output.\n{res.stdout}"
     except subprocess.CalledProcessError as e:
-        return f"Errore {file_path.name}: {e}"
+        return f"Error {file_path.name}: {e}"
 
-def run_specific(filename):
-    file_path = DATA_DIR / filename
-    if file_path.exists():
-        print(run_single(file_path))
-    else:
-        print(f"File non trovato: {file_path}")
-
-def run_all_parallel(max_workers=4):
-    files = list(DATA_DIR.glob("*.txt"))
+def run_parallel(files):
     if not EXE.exists() or not files:
-        print("Eseguibile o file mancanti.")
-        return
-
-    print(f"Avvio {len(files)} test in parallelo...")
-    with ProcessPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(run_single, f): f for f in files}
-        for future in as_completed(futures):
-            print(future.result())
-
-def plot_result(filename):
-    stem = Path(filename).stem
-    csv_path = LOG_DIR / f"{stem}.csv"
-    
-    if not csv_path.exists():
-        print(f"File log non trovato: {csv_path}")
-        return
-
-    x, y, std = [], [], []
-    with open(csv_path, "r") as f:
-        reader = csv.reader(f)
-        next(reader, None)  # Salta l'header (Gen,BestFitness,StdDev)
-        for row in reader:
-            if len(row) == 3:
-                x.append(int(row[0]))
-                y.append(float(row[1]))
-                std.append(float(row[2]))
-
-    fig, ax1 = plt.subplots(figsize=(10, 6))
-
-    ax1.set_xlabel("Generazione")
-    ax1.set_ylabel("Best Fitness", color="b")
-    ax1.plot(x, y, color="b", label="Best Fitness")
-    ax1.tick_params(axis="y", labelcolor="b")
-    ax1.grid(True)
-
-    ax2 = ax1.twinx()
-    ax2.set_ylabel("StdDev", color="r")
-    ax2.plot(x, std, color="r", linestyle="--", label="StdDev")
-    ax2.tick_params(axis="y", labelcolor="r")
-
-    plt.title(f"Convergenza e Diversità: {stem}")
-    fig.tight_layout()
-    plt.show()
+        return print("Missing executable or data files.")
+    workers = min(len(files), os.cpu_count() or 4)
+    with ProcessPoolExecutor(max_workers=workers) as ex:
+        for f in as_completed({ex.submit(run_single, f): f for f in files}):
+            print(f.result())
 
 if __name__ == "__main__":
-    if len(sys.argv) > 2 and sys.argv[1] == "--plot":
-        plot_result(sys.argv[2])
-    elif len(sys.argv) > 1:
-        run_specific(sys.argv[1])
-    else:
-        run_all_parallel()
+    files = [DATA_DIR / f for f in sys.argv[1:] if (DATA_DIR / f).exists()] if len(sys.argv) > 1 else list(DATA_DIR.glob("*.txt"))
+    run_parallel(files)
