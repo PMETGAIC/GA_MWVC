@@ -1,8 +1,7 @@
 import os, subprocess, sys
 from GA_PURO.parametri_istanze import PARAMETRI_PER_ISTANZA
 
-instances_dir, choice = sys.argv[1], sys.argv[2]
-runs = "100" 
+instances_dir, choice, runs = sys.argv[1], sys.argv[2], sys.argv[3]
 
 out_folder = "results/GA_HYBRID" if choice == "ibrido" else "results/GA_PURO"
 exec_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "GA_HYBRID/GA_H" if choice == "ibrido" else "GA_PURO/GA_params")
@@ -14,7 +13,6 @@ with open("risultati.txt", "w") as f:
         inst = os.path.join(instances_dir, cfg['name_file'])
         if not os.path.exists(inst): continue
 
-        # ORDINE CORRETTO: exec, inst, runs, pop, mut, cross, tour, elit, gens, csv
         cmd = [
             exec_path, inst, runs, 
             str(cfg['Pop']), str(cfg['Mut']), str(cfg['Cross']),
