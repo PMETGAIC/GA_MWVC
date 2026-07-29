@@ -110,6 +110,32 @@ class GA {
         }
     }
 
+    //
+    void mutate_bitflip(Solution& s, double current_mut_rate) {
+        int num_mut = std::binomial_distribution<int>(n, current_mut_rate)(rng);
+        std::uniform_int_distribution<int> d_idx(0, n - 1);
+        for (int i = 0; i < num_mut; ++i) {
+            int idx = d_idx(rng);
+            s.genes[idx / 64] ^= (1ULL << (idx % 64));
+        }
+    }
+
+    void mutate(Solution& s, const Graph& g, double current_mut_rate) {
+        if (current_mut_rate <= 0.0) return;
+        std::geometric_distribution<int> jump(current_mut_rate);
+        const auto& w = g.getWeights();
+        int idx = jump(rng);
+        while (idx < n) {
+            int block = idx / 64;
+            int bit = idx % 64;
+            bool is_set = (s.genes[block] >> bit) & 1;
+            
+            s.genes[block] ^= (1ULL << bit);
+            
+            idx += jump(rng) + 1;
+        }
+    }
+    // testati ma non validi quanto gli swap
 public:
     GA(const Graph& g, int p, double m, double cr, int ts, double er) 
         : n(g.getN()), row_size(g.getRowSize()), pop_size(p), tourney_size(ts), 
@@ -136,19 +162,24 @@ public:
         } else {
             stag_count++;
         }
+        
         if (stag_count > total_gens / 12) {
             std::uniform_real_distribution<double> r_mut(0.0, 1.0);
             for (int i = 1; i < pop_size; ++i) {
                 pop[i].genes = bestSolution.genes;
                 for (int j = 0; j < n; ++j) {
-                    if (r_mut(rng) < 0.10) pop[i].genes[j / 64] ^= (1ULL << (j % 64));
+                    if (r_mut(rng) < 0.10) {
+                        int b_idx = j / 64;
+                        pop[i].genes[b_idx] ^= (1ULL << (j % 64));
+                    }
                 }
-                evaluate(pop[i], g);
+                evaluate(pop[i], g);  
             }
             std::sort(pop.begin(), pop.end());
             stag_count = 0;
             return; 
         }
+
         double progress = (double)current_gen / total_gens;
         int current_tourney = tourney_size + (int)(4.0 * progress);
         double current_mut = mut_rate * (1.0 - 0.9 * progress); 
@@ -161,11 +192,12 @@ public:
         int window = std::min(pop_size, current_tourney * 2);
 
         for (int iter = 0; iter < pop_size; ++iter) {
-            auto child = select(current_tourney, d_pop);
+            auto child = select(current_tourney, d_pop); 
             if (r01(rng) < current_cross) child = crossover(child, select(current_tourney, d_pop));
             mutate_swap(child, current_mut);
-            evaluate(child, g);
-            
+
+            evaluate(child, g); 
+
             int closest = 0, min_d = INT_MAX;
             for (int i = 0; i < window; ++i) {
                 int idx = d_pop(rng);
@@ -183,7 +215,6 @@ public:
         std::sort(next_pop.begin(), next_pop.end());
         pop = std::move(next_pop);
     }
-
     void inject(const std::vector<Solution>& migrants) {
         std::sort(pop.begin(), pop.end());
         int idx = pop_size - 1;
@@ -218,7 +249,7 @@ void runBenchmark(const Graph& g, int p, double m, double c, int t, double e, in
     run_violations.reserve(runs);
 
     for (int n_run = 1; n_run <= runs; ++n_run) { 
-        futures.push_back(std::async(std::launch::async, [&]() {
+        futures.push_back(std::async(std::launch::async, [&, n_run]() {
             auto start = std::chrono::high_resolution_clock::now();
             std::vector<GA> islands;
             islands.reserve(num_islands);
@@ -234,42 +265,46 @@ void runBenchmark(const Graph& g, int p, double m, double c, int t, double e, in
 
             while (current_gen < total_gens) {
                 int steps = std::min(mig_interval, total_gens - current_gen);
-                std::vector<std::thread> threads;
-                for (int i = 0; i < num_islands; ++i) {
-                    threads.emplace_back([&islands, i, &g, current_gen, steps, total_gens]() {
-                        for (int s = 0; s < steps; ++s) islands[i].step(g, current_gen + s, total_gens);
-                    });
-                }
-                for (auto& th : threads) th.join();
-
-                Solution current_best = islands[0].getBestSolution();
-                for (int i = 1; i < num_islands; ++i) {
-                    if (islands[i].getBestSolution() < current_best) current_best = islands[i].getBestSolution();
-                }
-
-                if (n_run == 1 && !hist_file.empty()) {
-                    std::lock_guard<std::mutex> lock(run_mtx);
-                    double mean_w = 0;
-                    const auto& pop_ref = islands[0].getPop();
-                    for (const auto& sol : pop_ref) mean_w += sol.weight;
-                    mean_w /= pop_ref.size();
-                    double sq_sum = 0;
-                    for (const auto& sol : pop_ref) {
-                        sq_sum += (sol.weight - mean_w) * (sol.weight - mean_w);
+                
+                for (int s = 0; s < steps; ++s) {
+                    int gen_to_log = current_gen + s;
+                    
+                    std::vector<std::thread> threads;
+                    for (int i = 0; i < num_islands; ++i) {
+                        threads.emplace_back([&islands, i, &g, gen_to_log, total_gens]() {
+                            islands[i].step(g, gen_to_log, total_gens);
+                        });
                     }
-                    hist_out << current_gen << "," << current_best.weight << "," << std::sqrt(sq_sum / pop_ref.size()) << "\n";
-                }
+                    for (auto& th : threads) th.join();
 
-                if (early_stop) {
-                    if (current_best < run_best) {
-                        run_best = current_best;
-                        global_stag_gens = 0;
-                    } else {
-                        global_stag_gens += steps;
-                        if (global_stag_gens >= 500) {
-                            current_gen += steps;
-                            break; 
+                    Solution current_best = islands[0].getBestSolution();
+                    for (int i = 1; i < num_islands; ++i) {
+                        if (islands[i].getBestSolution() < current_best) {
+                            current_best = islands[i].getBestSolution();
                         }
+                    }
+
+                    if (n_run == 1 && hist_out.is_open()) {
+                        std::lock_guard<std::mutex> lock(run_mtx);
+                        
+                        double mean_w = 0;
+                        size_t total_pop_size = 0;
+                        for (const auto& isl : islands) {
+                            for (const auto& sol : isl.getPop()) {
+                                mean_w += sol.weight;
+                                total_pop_size++;
+                            }
+                        }
+                        
+                        mean_w /= total_pop_size > 0 ? total_pop_size : 1;
+                        double sq_sum = 0;
+                        const auto& pop_ref = islands[0].getPop();
+                        for (const auto& sol : pop_ref) {
+                            sq_sum += (sol.weight - mean_w) * (sol.weight - mean_w);
+                        }
+                        double std_dev = std::sqrt(sq_sum / (pop_ref.empty() ? 1 : pop_ref.size()));
+
+                        hist_out << gen_to_log << "," << current_best.weight << "," << std_dev << "\n";
                     }
                 }
 
@@ -282,6 +317,7 @@ void runBenchmark(const Graph& g, int p, double m, double c, int t, double e, in
                     }
                     islands[i].inject(incoming);
                 }
+                
                 current_gen += steps;
             }
 

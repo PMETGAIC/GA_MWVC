@@ -89,7 +89,7 @@ public:
         sorted_indices.resize(n);
         std::iota(sorted_indices.begin(), sorted_indices.end(), 0);
         std::sort(sorted_indices.begin(), sorted_indices.end(), [&](int a, int b) {
-            return (double)g.getDegree(a) / std::max(1, w[a]) > (double)g.getDegree(b) / std::max(1, w[b]);
+            return (double)g.getDegree(a) / std::max(1, w[a]) < (double)g.getDegree(b) / std::max(1, w[b]);
         });
         cover.resize(g.getRowSize(), 0);
         tabu_time.resize(n, 0);
@@ -147,22 +147,28 @@ public:
         std::uniform_real_distribution<double> r01(0.0, 1.0);
         const auto& w = g.getWeights();
         for (int i = 0; i < n; ++i) {
-            if ((p1.genes[i] && p2.genes[i]) || ((p1.genes[i] || p2.genes[i]) && r01(rng) < cross_prob[i])) {
-                child.genes[i] = 1; child.fitness += w[i];
+            if (p1.genes[i] == p2.genes[i]) {
+                child.genes[i] = p1.genes[i];
+            } else {
+                child.genes[i] = (r01(rng) < 0.5) ? 1 : 0; 
             }
+            if (child.genes[i]) child.fitness += w[i];
         }
         return child;
     }
 
-    void mutate(Solution& s, const Graph& g) {
-        if (mut_rate <= 0.0 || mut_rate >= 1.0) return;
-        std::geometric_distribution<int> jump(mut_rate);
+    void mutate_swap(Solution& s, const Graph& g) {
+        if (mut_rate <= 0.0) return;
+        int num_mut = std::binomial_distribution<int>(n, mut_rate)(rng);
+        std::uniform_int_distribution<int> d_idx(0, n - 1);
         const auto& w = g.getWeights();
-        int idx = jump(rng);
-        while (idx < n) {
-            s.genes[idx] ^= 1;
-            s.fitness += s.genes[idx] ? w[idx] : -w[idx];
-            idx += jump(rng) + 1;
+        for (int i = 0; i < num_mut; ++i) {
+            int idx1 = d_idx(rng), idx2 = d_idx(rng);
+            if (s.genes[idx1] != s.genes[idx2]) {
+                s.genes[idx1] ^= 1;
+                s.genes[idx2] ^= 1;
+                s.fitness += (s.genes[idx1] ? w[idx1] : -w[idx1]) + (s.genes[idx2] ? w[idx2] : -w[idx2]);
+            }
         }
     }
 
@@ -201,53 +207,66 @@ public:
         }
     }
 
-    void localSearch(Solution& s, const Graph& g, int max_steps) {
-        const int r_size = g.getRowSize(); 
+    void localSearch(Solution& s, const Graph& g) {
+        const int r_size = g.getRowSize();
         const auto& w = g.getWeights();
-        double temp = 0.5 * std::pow(0.99, current_gen);
+         
         std::fill(cover.begin(), cover.end(), 0);
-        std::fill(tabu_time.begin(), tabu_time.end(), 0);
         for (int i = 0; i < n; ++i) {
             if (s.genes[i]) cover[i / 64] |= (1ULL << (i % 64));
         }
-        auto indices = sorted_indices;
-        std::uniform_int_distribution<int> d100(1, 100), dNode(0, n - 1), dTabu(3, 7);
-        std::uniform_real_distribution<double> r01(0.0, 1.0);
-        if (d100(rng) <= 30) std::shuffle(indices.begin(), indices.end(), rng);
-        
-        for (int idx : indices) {
-            if (!s.genes[idx]) continue;
-            bool can_rm = true;
-            for (int b = 0; b < r_size; ++b) {
-                uint64_t self_mask = (idx / 64 == b) ? (1ULL << (idx % 64)) : 0ULL;
-                if (g.getAdjBlock(idx, b) & ~(cover[b] & ~self_mask)) { can_rm = false; break; }
-            }
-            if (can_rm) { 
-                s.genes[idx] = 0; s.fitness -= w[idx]; 
-                cover[idx / 64] &= ~(1ULL << (idx % 64)); 
-            }
-        }
-        
-        for (int step = 0; step < max_steps; ++step) {
-            int u = dNode(rng);
-            if (!s.genes[u] || tabu_time[u] > step) continue;
-            int delta = -w[u]; 
-            to_add.clear();
-            for (int b = 0; b < r_size; ++b) {
-                uint64_t unc = g.getAdjBlock(u, b) & ~cover[b];
-                while (unc) {
-                    int bit = __builtin_ctzll(unc);
-                    int v = b * 64 + bit;
-                    if (v < n) { to_add.push_back(v); delta += w[v]; }
-                    unc &= ~(1ULL << bit);
+
+        bool changed = true;
+        while (changed) { 
+            changed = false;
+             
+            for (int u : sorted_indices) { 
+                if (!s.genes[u]) continue;
+                bool redundant = true;
+                for (int b = 0; b < r_size; ++b) {
+                    uint64_t self_mask = (u / 64 == b) ? (1ULL << (u % 64)) : 0ULL;
+                    if (g.getAdjBlock(u, b) & ~(cover[b] & ~self_mask)) { 
+                        redundant = false; break; 
+                    }
+                }
+                if (redundant) {
+                    s.genes[u] = 0;
+                    s.fitness -= w[u];
+                    cover[u / 64] &= ~(1ULL << (u % 64));
+                    changed = true;
                 }
             }
-            if (delta < 0 || r01(rng) < temp) {
-                s.genes[u] = 0; s.fitness += delta; 
-                cover[u / 64] &= ~(1ULL << (u % 64));
-                for (int v : to_add) {
-                    s.genes[v] = 1; cover[v / 64] |= (1ULL << (v % 64));
-                    tabu_time[v] = step + dTabu(rng); 
+ 
+            for (int u : sorted_indices) {
+                if (!s.genes[u]) continue;
+                int delta = -w[u];
+                to_add.clear();
+                bool valid_swap = true;
+                
+                for (int b = 0; b < r_size; ++b) {
+                    uint64_t unc = g.getAdjBlock(u, b) & ~cover[b];
+                    while (unc) {
+                        int bit = __builtin_ctzll(unc);
+                        int v = b * 64 + bit;
+                        if (v < n) {
+                            delta += w[v];
+                            to_add.push_back(v);
+                            if (delta >= 0) { valid_swap = false; break; }
+                        }
+                        unc &= ~(1ULL << bit);
+                    }
+                    if (!valid_swap) break;
+                }
+                
+                if (valid_swap && delta < 0) {
+                    s.genes[u] = 0;
+                    s.fitness += delta;
+                    cover[u / 64] &= ~(1ULL << (u % 64));
+                    for (int v : to_add) {
+                        s.genes[v] = 1;
+                        cover[v / 64] |= (1ULL << (v % 64));
+                    }
+                    changed = true;
                 }
             }
         }
@@ -267,46 +286,79 @@ public:
 
     void step(const Graph& g, int tot_gens) {
         current_gen++;
-        int min_d = std::max(1, (int)((n / 50.0) * (1.0 - (double)current_gen / tot_gens)));
         bool improved = false;
-        std::sort(pop.begin(), pop.end());
-        int elite_count = std::min(pop_size - 1, (int)(pop_size * elitism_rate));
+        const auto& w = g.getWeights();
+        std::vector<Solution> next_pop = pop;
         std::uniform_real_distribution<double> r01(0.0, 1.0);
+        std::uniform_int_distribution<int> d_pop(0, pop_size - 1);
         
+        int window = std::min(pop_size, tourney_size * 2);
+
         for (int iter = 0; iter < pop_size; ++iter) {
-            Solution p1 = select(tourney_size), p2 = select(tourney_size);
-            for (int i = 0; i < 3; ++i) { 
-                Solution cand = select(tourney_size);
-                if (getHammingDistance(p1.genes, cand.genes) > (n / 20) && cand.fitness < p2.fitness) p2 = cand;
-            }
-            Solution child = r01(rng) < cross_rate ? crossover(p1, p2, g) : p1;
-            mutate(child, g); repair(child, g); localSearch(child, g, 50);
-            isValid(child, g);
-            if (child < bestSolution) { bestSolution = child; val_for_best = isValid_calls; improved = true; }
+            Solution p1 = select(tourney_size);
+            Solution p2 = select(tourney_size);
             
-            int worst = elite_count; bool diverse = true;
-            for (int i = 0; i < pop_size; ++i) {
-                if (getHammingDistance(pop[i].genes, child.genes) < min_d) { diverse = false; break; }
-                if (i >= elite_count && pop[i].fitness > pop[worst].fitness) worst = i;
+            Solution child = (r01(rng) < cross_rate) ? crossover(p1, p2, g) : p1;
+            mutate_swap(child, g); 
+            repair(child, g); 
+            localSearch(child, g);  
+            isValid(child, g);
+            
+            if (child < bestSolution) { 
+                bestSolution = child; 
+                val_for_best = isValid_calls; 
+                improved = true; 
             }
-            if (diverse && worst < pop_size && child.fitness < pop[worst].fitness) pop[worst] = child;
-        }
-        improved ? stagnated_gens = 0 : stagnated_gens++;
-        if (stagnated_gens > tot_gens / 5) {
-            stagnated_gens = 0;
-            std::uniform_int_distribution<int> r_bit(0, 1);
-            for (int i = pop_size / 10; i < pop_size; ++i) { 
-                pop[i].fitness = 0;
+             
+            int closest = 0, min_d = INT_MAX;
+            for (int i = 0; i < window; ++i) {
+                int idx = d_pop(rng);
+                int d = 0;
                 for (int j = 0; j < n; ++j) {
-                    pop[i].genes[j] = r_bit(rng);
-                    if (pop[i].genes[j]) pop[i].fitness += g.getWeights()[j];
+                    if (child.genes[j] != next_pop[idx].genes[j]) d++;
+                }
+                if (d < min_d) { min_d = d; closest = idx; }
+            }
+            // Il figlio sostituisce il suo simile (nicchia genetica) per non uccidere gli altri rami!
+            if (child.fitness <= next_pop[closest].fitness) {
+                next_pop[closest] = child;
+            }
+        }
+        
+        // Conserviamo l'élite
+        std::sort(pop.begin(), pop.end());
+        std::sort(next_pop.begin(), next_pop.end());
+        int elite_count = std::max(1, (int)(pop_size * elitism_rate));
+        for (int i = 0; i < elite_count; ++i) {
+            next_pop[pop_size - 1 - i] = pop[i]; 
+        }
+        std::sort(next_pop.begin(), next_pop.end());
+        pop = std::move(next_pop);
+        
+        // Anti-Stagnazione Veloce
+        improved ? stagnated_gens = 0 : stagnated_gens++;
+        if (stagnated_gens > tot_gens / 12) { 
+            stagnated_gens = 0;
+            std::binomial_distribution<int> heavy_mut(n, 0.15); // Mutazione del 15%
+            for (int i = elite_count; i < pop_size; ++i) { 
+                pop[i].genes = bestSolution.genes;
+                pop[i].fitness = bestSolution.fitness;
+                int n_flips = heavy_mut(rng);
+                for (int m = 0; m < n_flips; ++m) {
+                    int u = d_pop(rng) % n;
+                    pop[i].genes[u] ^= 1;
+                    pop[i].fitness += pop[i].genes[u] ? w[u] : -w[u];
                 }
                 repair(pop[i], g);
+                localSearch(pop[i], g);
             }
         }
+        
+        // Logging CSV
         double mean = std::accumulate(pop.begin(), pop.end(), 0.0, [](double a, const auto& s){ return a + s.fitness; }) / pop_size;
         double var = std::accumulate(pop.begin(), pop.end(), 0.0, [m=mean](double a, const auto& s){ return a + (s.fitness - m) * (s.fitness - m); }) / pop_size;
-        history_std.push_back(std::sqrt(var)); history.push_back(bestSolution.fitness);
+        history_std.push_back(std::sqrt(var)); 
+        history.push_back(bestSolution.fitness);
     }
 
     void saveHistory(const std::string& fn) const {
@@ -336,19 +388,24 @@ void runBenchmark(const Graph& g, int pop_size, double mut_rate, double cross_ra
         for (int i = 0; i < gens; ++i) ga.step(g, gens);
         double elapsed = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - start).count();
         metrics.log(elapsed, ga.getBestFitness(), ga.getValForBest());
-        std::cout << "Run " << run << "/" << N << " | Fitness: " << ga.getBestFitness() << "\n";
         if (run == 1 && !out.empty()) ga.saveHistory(out);
     }
     metrics.printReport();
 }
 
 int main(int argc, char* argv[]) {
-    if (argc < 10) {
-        std::cerr << "Usage: " << argv[0] << " <graph> <pop_size> <mut_rate> <cross_rate> <tourney_size> <elitism_rate> <gens> <runs> <out_csv>\n";
-        return 1;
-    }
+    if (argc < 9) return 1;
     Graph g(argv[1]);
-    if (g.getN() == 0) { std::cerr << "Graph loading failed!\n"; return 1; }
-    runBenchmark(g, std::stoi(argv[2]), std::stod(argv[3]), std::stod(argv[4]), std::stoi(argv[5]), std::stod(argv[6]), std::stoi(argv[7]), std::stoi(argv[8]), argv[9]); 
+    int runs = std::stoi(argv[2]);
+    int p = std::stoi(argv[3]);
+    double m = std::stod(argv[4]);
+    double c = std::stod(argv[5]);
+    int t = std::stoi(argv[6]);
+    double e = std::stod(argv[7]);
+    int gens = std::stoi(argv[8]);
+    
+    std::string hist = (argc > 9) ? argv[9] : "";
+
+    runBenchmark(g, p, m, c, t, e, gens, runs, hist);
     return 0;
 }
